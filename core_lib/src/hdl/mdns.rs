@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use tokio::time::{Instant, interval_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::DEVICE_NAME;
-use crate::utils::{DeviceType, gen_mdns_endpoint_info, gen_mdns_name};
+use crate::utils::{DeviceType, gen_mdns_endpoint_info, gen_mdns_name, lan_ipv4s};
 
 const INNER_NAME: &str = "MDnsServer";
 const TICK_INTERVAL: Duration = Duration::from_secs(60);
@@ -35,6 +36,10 @@ impl Visibility {
 pub struct MDnsServer {
     daemon: ServiceDaemon,
     service_info: ServiceInfo,
+    endpoint_id: [u8; 4],
+    service_port: u16,
+    /// Addresses in `service_info` (empty: mdns-sd fills them in itself).
+    addrs: Vec<IpAddr>,
     ble_receiver: Receiver<()>,
     visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
     visibility_receiver: watch::Receiver<Visibility>,
@@ -48,11 +53,16 @@ impl MDnsServer {
         visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
         visibility_receiver: watch::Receiver<Visibility>,
     ) -> Result<Self, anyhow::Error> {
-        let service_info = Self::build_service(endpoint_id, service_port, DeviceType::Laptop)?;
+        let addrs = Self::service_addrs();
+        let service_info =
+            Self::build_service(endpoint_id, service_port, DeviceType::Laptop, &addrs)?;
 
         Ok(Self {
             daemon: ServiceDaemon::new()?,
             service_info,
+            endpoint_id,
+            service_port,
+            addrs,
             ble_receiver,
             visibility_sender,
             visibility_receiver,
@@ -108,6 +118,21 @@ impl MDnsServer {
                     }
                 },
                 _ = interval.tick() => {
+                    // Re-announce when the host's addresses changed (new network, DHCP, VPN).
+                    if visibility == Visibility::Visible {
+                        let addrs = Self::service_addrs();
+                        if addrs != self.addrs {
+                            info!("{INNER_NAME}: addresses changed: {addrs:?}");
+                            self.service_info = Self::build_service(
+                                self.endpoint_id,
+                                self.service_port,
+                                DeviceType::Laptop,
+                                &addrs,
+                            )?;
+                            self.addrs = addrs;
+                            self.daemon.register(self.service_info.clone())?;
+                        }
+                    }
                     if visibility != Visibility::Temporarily {
                         continue;
                     }
@@ -128,10 +153,19 @@ impl MDnsServer {
         Ok(())
     }
 
+    /// Addresses to advertise, sorted so a change of network can be detected by comparison.
+    fn service_addrs() -> Vec<IpAddr> {
+        let mut addrs: Vec<IpAddr> = lan_ipv4s().into_iter().map(IpAddr::V4).collect();
+        addrs.sort();
+        addrs.dedup();
+        addrs
+    }
+
     fn build_service(
         endpoint_id: [u8; 4],
         service_port: u16,
         device_type: DeviceType,
+        addrs: &[IpAddr],
     ) -> Result<ServiceInfo, anyhow::Error> {
         // This `name` is going to be random every time RQS service restarts.
         // If that is not desired, derive host_name, etc. via some other means
@@ -141,15 +175,22 @@ impl MDnsServer {
         let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &device_name);
 
         let properties = [("n", endpoint_info)];
+        // Explicit addresses rather than `enable_addr_auto`: auto would add every interface
+        // address, the VPN's /32 included (see `lan_ipv4s`); `disable_interface` doesn't help,
+        // as `register` fills in auto addresses from all interfaces regardless.
         let si = ServiceInfo::new(
             "_FC9F5ED42C8A._tcp.local.",
             &name,
             &name, // Needs to be ASCII?
-            "",
+            addrs,
             service_port,
             &properties[..],
-        )?
-        .enable_addr_auto(AddrType::V4);
+        )?;
+        let si = if addrs.is_empty() {
+            si.enable_addr_auto(AddrType::V4)
+        } else {
+            si
+        };
 
         Ok(si)
     }

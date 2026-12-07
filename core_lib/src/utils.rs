@@ -209,23 +209,37 @@ pub fn get_download_dir() -> PathBuf {
     Path::new("/").to_path_buf()
 }
 
-/// First non-loopback IPv4 address of this host (used to advertise our Wi-Fi-LAN
-/// endpoint in a bandwidth-upgrade). Prefers private LAN ranges when several exist.
+/// IPv4 addresses a peer on the local network can reach: not loopback, not link-local, and not a
+/// /32 host address. VPN clients (strongSwan, for one) put their virtual IP on the Wi-Fi
+/// interface as a /32; advertising it sends the phone to an address it can't reach.
+pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
+    let Ok(addrs) = get_if_addrs() else {
+        return Vec::new();
+    };
+    addrs
+        .into_iter()
+        .filter_map(|ia| match ia.addr {
+            get_if_addrs::IfAddr::V4(a)
+                if !a.ip.is_loopback()
+                    && !a.ip.is_link_local()
+                    && u32::from(a.netmask) != u32::MAX =>
+            {
+                Some(a.ip)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// IPv4 address to advertise as our Wi-Fi-LAN endpoint in a bandwidth upgrade (see
+/// `lan_ipv4s`). Prefers private LAN ranges when several exist.
 pub fn local_ipv4() -> Option<[u8; 4]> {
-    let addrs = get_if_addrs().ok()?;
-    let mut fallback: Option<[u8; 4]> = None;
-    for ia in addrs {
-        if let std::net::IpAddr::V4(v4) = ia.ip() {
-            if v4.is_loopback() || v4.is_link_local() {
-                continue;
-            }
-            if v4.is_private() {
-                return Some(v4.octets());
-            }
-            fallback.get_or_insert(v4.octets());
-        }
-    }
-    fallback
+    let addrs = lan_ipv4s();
+    addrs
+        .iter()
+        .find(|a| a.is_private())
+        .or(addrs.first())
+        .map(Ipv4Addr::octets)
 }
 
 pub fn is_not_self_ip(ip_address: &Ipv4Addr) -> bool {
