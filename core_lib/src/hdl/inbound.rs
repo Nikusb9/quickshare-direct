@@ -1823,7 +1823,6 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // Which path: a hotspot we host (started in the background, see hotspot_task) or the
         // shared Wi-Fi. QSD_BWU_PORT fixes the listening port (firewalls).
         let hotspot_task = self.hotspot_task.take();
-        let use_hotspot = hotspot_task.is_some();
         let port: u16 = std::env::var("QSD_BWU_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
@@ -1831,21 +1830,31 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
         let port = listener.local_addr()?.port();
 
-        let accept_timeout = if use_hotspot {
+        let mut hotspot = None;
+        if let Some(task) = hotspot_task {
+            let failure = match task.await {
+                Ok(Ok(hs)) => {
+                    hotspot = Some(hs);
+                    None
+                }
+                Ok(Err(e)) => Some(format!("couldn't start a hotspot ({e})")),
+                Err(e) => Some(format!("hotspot task failed ({e})")),
+            };
+            if let Some(why) = failure {
+                // A phone that reported an address in our /24 shares our Wi-Fi network: the
+                // LAN path still beats Bluetooth.
+                if !self.peer_on_our_lan() {
+                    warn!("BWU: {why}; staying on Bluetooth");
+                    return Ok(());
+                }
+                warn!("BWU: {why}; the phone is on our network, offering WIFI_LAN instead");
+            }
+        }
+
+        let accept_timeout = if let Some(hs) = hotspot {
             use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
                 UpgradePathInfo,
                 upgrade_path_info::{Medium, WifiDirectCredentials, WifiHotspotCredentials},
-            };
-            let hs = match hotspot_task.expect("checked").await {
-                Ok(Ok(hs)) => hs,
-                Ok(Err(e)) => {
-                    warn!("BWU: couldn't start a hotspot ({e}); staying on Bluetooth");
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!("BWU: hotspot task failed ({e}); staying on Bluetooth");
-                    return Ok(());
-                }
             };
             info!(
                 "BWU: offering {} upgrade: {} (gateway {}:{port}, {} MHz)",
